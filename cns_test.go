@@ -270,3 +270,104 @@ func TestCNS_String(t *testing.T) {
 		})
 	}
 }
+
+func cnsRefValid(s string) bool {
+	var digits [15]byte
+	switch len(s) {
+	case 15:
+		copy(digits[:], s)
+	case 18:
+		if s[3] != ' ' || s[8] != ' ' || s[13] != ' ' {
+			return false
+		}
+		copy(digits[0:3], s[0:3])
+		copy(digits[3:7], s[4:8])
+		copy(digits[7:11], s[9:13])
+		copy(digits[11:15], s[14:18])
+	default:
+		return false
+	}
+
+	switch digits[0] {
+	case '1', '2', '7', '8', '9':
+	default:
+		return false
+	}
+
+	var sum int
+	for i, c := range digits {
+		if c < '0' || c > '9' {
+			return false
+		}
+		sum += int(c-'0') * (15 - i)
+	}
+	return sum%11 == 0
+}
+
+func TestCNS_AllByteMutationsAndDifferential(t *testing.T) {
+	for _, base := range []string{"708521331850008", "708 5213 3185 0008", "174598435280018", "174 5984 3528 0018"} {
+		buf := make([]byte, len(base))
+		for pos := range len(base) {
+			copy(buf, base)
+			for b := range 256 {
+				buf[pos] = byte(b)
+				s := string(buf)
+				got := CNS(s).IsValid()
+				want := cnsRefValid(s)
+				if got != want {
+					t.Fatalf("IsValid(%q) = %v, want %v (pos=%d, byte=%#x)", s, got, want, pos, b)
+				}
+				str := CNS(s).String()
+				if want {
+					if len(str) != 18 || !cnsRefValid(str) {
+						t.Fatalf("String(%q) = %q, want valid 18-byte CNS", s, str)
+					}
+				} else if str != "" {
+					t.Fatalf("String(%q) = %q, want empty", s, str)
+				}
+			}
+		}
+	}
+
+	for range 20_000 {
+		formatted := GenerateCNS()
+		if !cnsRefValid(string(formatted)) || !formatted.IsValid() {
+			t.Fatalf("GenerateCNS produced invalid CNS: %q", formatted)
+		}
+		raw := CNS(string(formatted[0:3]) + string(formatted[4:8]) + string(formatted[9:13]) + string(formatted[14:18]))
+		if !raw.IsValid() || raw.String() != string(formatted) {
+			t.Fatalf("raw round-trip failed for %q", formatted)
+		}
+		if formatted.String() != string(formatted) {
+			t.Fatalf("formatted.String() = %q, want %q", formatted.String(), formatted)
+		}
+	}
+}
+
+func BenchmarkCNS_String18(b *testing.B) {
+	const cns = CNS("708 5213 3185 0008")
+	b.ReportAllocs()
+	for range b.N {
+		stringSink = cns.String()
+	}
+}
+
+func BenchmarkCNS_String15(b *testing.B) {
+	const cns = CNS("708521331850008")
+	b.ReportAllocs()
+	for range b.N {
+		stringSink = cns.String()
+	}
+}
+
+func BenchmarkCNS_IsValid18Batch(b *testing.B) {
+	cnss := make([]CNS, 4096)
+	for i := range cnss {
+		cnss[i] = GenerateCNS()
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		boolSink = cnss[i&4095].IsValid()
+	}
+}
