@@ -398,3 +398,111 @@ func TestGenerateCPF_Distribution(t *testing.T) {
 		}
 	}
 }
+
+func TestCPF_AllByteMutationsAndEdgeCases(t *testing.T) {
+	// Exhaustive single-byte mutation across all 256 byte values at every
+	// position for both 11-byte and 14-byte CPFs.
+	base14 := "453.178.287-91"
+	base11 := "45317828791"
+
+	for _, base := range []string{base11, base14} {
+		buf := make([]byte, len(base))
+		for pos := range len(base) {
+			copy(buf, base)
+			for b := range 256 {
+				buf[pos] = byte(b)
+				s := string(buf)
+				got := CPF(s).IsValid()
+				want := cpfRefValid(s)
+				if got != want {
+					t.Fatalf("IsValid(%q) = %v, want %v (pos=%d, byte=%#x)", s, got, want, pos, b)
+				}
+				str := CPF(s).String()
+				if want {
+					if str != base14 && !cpfRefValid(str) {
+						t.Fatalf("String(%q) = %q, want valid formatted CPF", s, str)
+					}
+				} else if str != "" {
+					t.Fatalf("String(%q) = %q, want empty string", s, str)
+				}
+			}
+		}
+	}
+
+	// All-equal 9 base digits with every possible pair of check digits (00..99).
+	for d := byte('0'); d <= '9'; d++ {
+		for dv1 := byte('0'); dv1 <= '9'; dv1++ {
+			for dv2 := byte('0'); dv2 <= '9'; dv2++ {
+				raw := string([]byte{d, d, d, d, d, d, d, d, d, dv1, dv2})
+				formatted := string([]byte{d, d, d, '.', d, d, d, '.', d, d, d, '-', dv1, dv2})
+				for _, s := range []string{raw, formatted} {
+					if CPF(s).IsValid() != cpfRefValid(s) {
+						t.Fatalf("repeated-base mismatch for %q", s)
+					}
+					if CPF(s).String() != "" {
+						t.Fatalf("repeated-base String(%q) = %q, want empty", s, CPF(s).String())
+					}
+				}
+			}
+		}
+	}
+
+	// String round-trips across generated CPFs.
+	for range 10_000 {
+		formatted := GenerateCPF()
+		raw := CPF(cpfToRaw(string(formatted)))
+		if got := formatted.String(); got != string(formatted) {
+			t.Fatalf("formatted.String() = %q, want %q", got, formatted)
+		}
+		if got := raw.String(); got != string(formatted) {
+			t.Fatalf("raw.String() = %q, want %q", got, formatted)
+		}
+		if got, err := raw.Value(); err != nil || got != string(formatted) {
+			t.Fatalf("raw.Value() = (%v, %v), want (%q, nil)", got, err, formatted)
+		}
+	}
+
+	// Boundary bases for cpfFromBase.
+	for _, tc := range []struct {
+		v    uint32
+		want CPF
+	}{
+		{0, "000.000.000-00"},
+		{111_111_111, "111.111.111-11"},
+		{999_999_999, "999.999.999-99"},
+	} {
+		if got := cpfFromBase(tc.v); got != tc.want {
+			t.Fatalf("cpfFromBase(%d) = %q, want %q", tc.v, got, tc.want)
+		}
+	}
+	for _, v := range []uint32{1, 999, 1_000, 999_999, 1_000_000, 999_000_000, 999_999_998} {
+		c := cpfFromBase(v)
+		if !cpfRefValid(string(c)) || !c.IsValid() {
+			t.Fatalf("cpfFromBase(%d) = %q failed validation", v, c)
+		}
+	}
+}
+
+func BenchmarkCPF_IsValid14Batch(b *testing.B) {
+	cpfs := make([]CPF, 4096)
+	for i := range cpfs {
+		cpfs[i] = GenerateCPF()
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		boolSink = cpfs[i&4095].IsValid()
+	}
+}
+
+func BenchmarkCPF_IsValid11Batch(b *testing.B) {
+	cpfs := make([]CPF, 4096)
+	for i := range cpfs {
+		cpfs[i] = CPF(cpfToRaw(string(GenerateCPF())))
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		boolSink = cpfs[i&4095].IsValid()
+	}
+}

@@ -2,8 +2,11 @@ package br
 
 import (
 	"database/sql/driver"
+	"encoding/binary"
 	"errors"
 	"math/bits"
+	"math/rand/v2"
+	"unsafe"
 )
 
 // CPF represents a Brazilian CPF.
@@ -21,72 +24,135 @@ func NewCPF(s string) (CPF, error) {
 	return cpf, nil
 }
 
+// cpfRandState holds the state for wyrand used by GenerateCPF.
+var cpfRandState = rand.Uint64()
+
+// cpfGroup3 packs for each 3-digit value g = 100*a + 10*b + c in [0, 999]:
+//   - bits  0..31: ASCII bytes [a+'0', b+'0', c+'0', '.']
+//   - bits 32..39: digit sum       ds = a + b + c       (0..27)
+//   - bits 40..47: weighted sum    ws = 4*a + 3*b + 2*c (0..81)
+//
+// Sized to 1024 so masking with &1023 eliminates bounds checks.
+var cpfGroup3 = func() (t [1024]uint64) {
+	for g := range uint64(1000) {
+		a := g / 100
+		b := (g / 10) % 10
+		c := g % 10
+		ascii := (a + '0') | (b+'0')<<8 | (c+'0')<<16 | uint64('.')<<24
+		ds := a + b + c
+		ws := 4*a + 3*b + 2*c
+		t[g] = ascii | ds<<32 | ws<<40
+	}
+	return t
+}()
+
 // GenerateCPF generates a pseudo-random valid CPF.
 func GenerateCPF() CPF {
-	// Taken from stdlib, take a look at the method:
-	// func (r *Rand) uint64n(n uint64) uint64
-	//
-	// See also:
-	// https://lemire.me/blog/2016/06/27/a-fast-alternative-to-the-modulo-reduction
-	// https://lemire.me/blog/2016/06/30/fast-random-shuffling
+	// Allocate output buffer upfront so no live values spill across malloc.
+	buf := new([14]byte)
 
+	// Generate three independent uniform 3-digit groups in [0, 1000) from a
+	// single 64-bit random word using 21-bit Lemire rejection (2^21 % 1000 = 152,
+	// rejection probability < 0.022% per triple).
 	const (
-		n      = 1_000_000_000
-		thresh = (1 << 64) % n
+		mask21 = (1 << 21) - 1
+		thresh = (1 << 21) % 1000
 	)
 
-	var v uint32
+	var g0, g1, g2 uint64
 	for {
-		hi, lo := bits.Mul64(pcg.Uint64(), n)
-		for lo < thresh {
-			hi, lo = bits.Mul64(pcg.Uint64(), n)
-		}
-		v = uint32(hi)
+		// wyrand (Wang Yi): passes BigCrush and PractRand.
+		cpfRandState += 0xa0761d6478bd642f
+		hi, lo := bits.Mul64(cpfRandState, cpfRandState^0xe7037ed1a0b428db)
+		r := hi ^ lo
 
-		if v%111_111_111 != 0 {
-			break
+		p0 := (r & mask21) * 1000
+		p1 := ((r >> 21) & mask21) * 1000
+		p2 := ((r >> 42) & mask21) * 1000
+		if (((p0&mask21)-thresh)|((p1&mask21)-thresh)|((p2&mask21)-thresh))>>63 != 0 {
+			continue
 		}
+
+		g0 = p0 >> 21
+		g1 = p1 >> 21
+		g2 = p2 >> 21
+		if (g0^g1)|(g1^g2) == 0 && g0%111 == 0 {
+			continue
+		}
+		break
 	}
 
-	return cpfFromBase(v)
+	e0 := cpfGroup3[g0&1023]
+	e1 := cpfGroup3[g1&1023]
+	e2 := cpfGroup3[g2&1023]
+
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(e0))
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(e1))
+	binary.LittleEndian.PutUint32(buf[8:12], uint32(e2)^('.'^'-')<<24)
+
+	// Upper 32 bits of each entry hold ds (byte 0, max 27) and ws (byte 1, max 81).
+	// Adding all three cannot overflow either byte lane (max 81 and 243).
+	s := (e0 >> 32) + (e1 >> 32) + (e2 >> 32)
+	ds0 := (e0 >> 32) & 0xFF
+	ds1 := (e1 >> 32) & 0xFF
+
+	// sum1 = (10*d0+9*d1+8*d2) + (7*d3+6*d4+5*d5) + (4*d6+3*d7+2*d8)
+	//      = ws + 6*ds0 + 3*ds1
+	sum1 := (s >> 8) + 6*ds0 + 3*ds1
+	c1 := uint64(cpfCheckDigit[sum1&1023])
+	sum2 := sum1 + (s & 0xFF) + 2*c1
+	c2 := uint64(cpfCheckDigit[sum2&1023])
+
+	buf[12] = byte(c1) + '0'
+	buf[13] = byte(c2) + '0'
+	return CPF(unsafe.String(&buf[0], 14))
 }
 
 func cpfFromBase(v uint32) CPF {
-	q := v / 100_000 // first four digits
-	r := v % 100_000 // last five digits
+	buf := new([14]byte)
 
-	d0 := q / 1000
-	d1 := q / 100 % 10
-	d2 := q / 10 % 10
-	d3 := q % 10
-	d4 := r / 10_000
-	d5 := r / 1000 % 10
-	d6 := r / 100 % 10
-	d7 := r / 10 % 10
-	d8 := r % 10
+	g0 := uint64(v / 1_000_000)
+	rem := v - uint32(g0)*1_000_000
+	g1 := uint64(rem / 1_000)
+	g2 := uint64(rem - uint32(g1)*1_000)
 
-	sum1 := 10*d0 + 9*d1 + 8*d2 + 7*d3 + 6*d4 + 5*d5 + 4*d6 + 3*d7 + 2*d8
-	var e1 uint32
-	if rest := sum1 % 11; rest >= 2 {
-		e1 = 11 - rest
-	}
+	e0 := cpfGroup3[g0&1023]
+	e1 := cpfGroup3[g1&1023]
+	e2 := cpfGroup3[g2&1023]
 
-	sum2 := sum1 + d0 + d1 + d2 + d3 + d4 + d5 + d6 + d7 + d8 + 2*e1
-	var e2 uint32
-	if rest := sum2 % 11; rest >= 2 {
-		e2 = 11 - rest
-	}
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(e0))
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(e1))
+	binary.LittleEndian.PutUint32(buf[8:12], uint32(e2)^('.'^'-')<<24)
 
-	return CPF([]byte{
-		byte(d0) + '0', byte(d1) + '0', byte(d2) + '0', '.',
-		byte(d3) + '0', byte(d4) + '0', byte(d5) + '0', '.',
-		byte(d6) + '0', byte(d7) + '0', byte(d8) + '0', '-',
-		byte(e1) + '0', byte(e2) + '0',
-	})
+	s := (e0 >> 32) + (e1 >> 32) + (e2 >> 32)
+	ds0 := (e0 >> 32) & 0xFF
+	ds1 := (e1 >> 32) & 0xFF
+
+	sum1 := (s >> 8) + 6*ds0 + 3*ds1
+	c1 := uint64(cpfCheckDigit[sum1&1023])
+	sum2 := sum1 + (s & 0xFF) + 2*c1
+	c2 := uint64(cpfCheckDigit[sum2&1023])
+
+	buf[12] = byte(c1) + '0'
+	buf[13] = byte(c2) + '0'
+	return CPF(unsafe.String(&buf[0], 14))
 }
 
 // ErrInvalidCPF is an error returned when an invalid CPF is encountered.
 var ErrInvalidCPF = errors.New("br: invalid cpf")
+
+// cpfCheckDigit maps sum in [0, 1023] to its CPF check digit:
+// 0 if sum%11 < 2, else 11 - sum%11.
+// Sized to a power of two (1024) so masking with &1023 eliminates bounds checks
+// and keeps IsValid a zero-frame leaf function; only indices [0, 585] are used.
+var cpfCheckDigit = func() (t [1024]byte) {
+	for i := range t {
+		if r := i % 11; r >= 2 {
+			t[i] = byte(11 - r)
+		}
+	}
+	return t
+}()
 
 // IsValid checks whether the provided CPF is valid based on its checksum
 // digits.
@@ -96,155 +162,142 @@ var ErrInvalidCPF = errors.New("br: invalid cpf")
 func (cpf CPF) IsValid() bool {
 	switch len(cpf) {
 	case 11:
-		return validCPF11(string(cpf))
+		s := string(cpf)
+		lo := load64(s)
+		hi := load32(s[7:])
+
+		v := lo ^ 0x3030303030303030
+		h := hi ^ 0x30303030
+		if (v|(v+0x0606060606060606)|uint64(h|(h+0x06060606)))&0xF0F0F0F0F0F0F0F0 != 0 {
+			return false
+		}
+		if (lo^bits.RotateLeft64(lo, 8))|uint64(hi^bits.RotateLeft32(hi, 8)) == 0 {
+			return false
+		}
+
+		w := (v * 0x0706050403020100) >> 56
+		d := (v * 0x0101010101010101) >> 56
+		d8 := uint64((h >> 8) & 0x0F)
+		d9 := uint64((h >> 16) & 0x0F)
+
+		sum1 := w + 3*d + 2*d8
+		sum2 := (w + 4*d) + (3*d8 + 2*d9)
+
+		e1 := uint64(cpfCheckDigit[sum1&1023])
+		e2 := uint64(cpfCheckDigit[sum2&1023])
+		return uint64(h>>16) == e1|e2<<8
+
 	case 14:
-		return validCPF14(string(cpf))
+		s := string(cpf)
+		lo := load64(s)
+		hi := load64(s[6:])
+
+		v := lo ^ 0x2E3030302E303030
+		h := hi ^ 0x30302D3030302E30
+		if (v|(v+0x0F0606060F060606)|h|(h+0x06060F0606060F06))&0xF0F0F0F0F0F0F0F0 != 0 {
+			return false
+		}
+
+		lo32 := uint32(v)
+		if (lo32^uint32(v>>32))|(lo32^uint32(h>>16))|((lo32^(lo32>>8))&0xFFFF) == 0 {
+			return false
+		}
+
+		wv := (v * 0x0504030002010000) >> 56 // 5*d0 + 4*d1 + 3*d2 + 2*d3 + d4
+		dv := (v * 0x0101010101010101) >> 56 // d0 + d1 + d2 + d3 + d4 + d5
+		h1 := (h * 0x0000040302000000) >> 56 // 4*d6 + 3*d7 + 2*d8
+		h2 := (h * 0x0000050403000200) >> 56 // 5*d6 + 4*d7 + 3*d8 + 2*dv1
+
+		dv5 := 5 * dv
+		sum1 := (wv + h1) + dv5
+		sum2 := (wv + dv) + (h2 + dv5)
+
+		e1 := uint64(cpfCheckDigit[sum1&1023])
+		e2 := uint64(cpfCheckDigit[sum2&1023])
+		return h>>48 == e1|e2<<8
+
 	default:
 		return false
 	}
 }
 
-func validCPF11(s string) bool {
-	if len(s) != 11 {
-		return false
-	}
-
-	lo := load64(s)
-	hi := load32(s[7:])
-
-	if nonDigits64(lo)|uint64(nonDigits32(hi)) != 0 {
-		return false
-	}
-
-	// A word rotated by one byte equals itself only if all its bytes are equal.
-	if (lo^bits.RotateLeft64(lo, 8))|uint64(hi^bits.RotateLeft32(hi, 8)) == 0 {
-		return false
-	}
-
-	v := lo & 0x0F0F0F0F0F0F0F0F // ASCII digits to their values
-	d8 := uint64(hi>>8) & 0x0F
-	d9 := uint64(hi>>16) & 0x0F
-	d10 := uint64(hi>>24) & 0x0F
-
-	// Spreading every other digit into 16-bit lanes and multiplying by the
-	// weights packed in reverse makes the top lane of each product accumulate
-	// a 4-term weighted sum. No partial sum can exceed 16 bits, so lanes
-	// never carry into each other.
-	e := v & 0x00FF00FF00FF00FF        // d0 d2 d4 d6
-	o := (v >> 8) & 0x00FF00FF00FF00FF // d1 d3 d5 d7
-	const we = 10<<48 | 8<<32 | 6<<16 | 4
-	const wo = 9<<48 | 7<<32 | 5<<16 | 3
-	sum1 := (e*we)>>48 + (o*wo)>>48 + 2*d8
-
-	var e1 uint64
-	if rest := sum1 % 11; rest >= 2 {
-		e1 = 11 - rest
-	}
-
-	// The second checksum weights each base digit one higher than the first:
-	// sum2 = sum1 + d0+..+d8 + 2*d9. Multiplying by 0x01 repeated makes the
-	// top byte of the product the sum of all eight bytes (at most 72, so no
-	// carry).
-	sum2 := sum1 + (v*0x0101010101010101)>>56 + d8 + 2*d9
-	var e2 uint64
-	if rest := sum2 % 11; rest >= 2 {
-		e2 = 11 - rest
-	}
-
-	return (d9^e1)|(d10^e2) == 0
-}
-
-func validCPF14(s string) bool {
-	if len(s) != 14 {
-		return false
-	}
-
-	// NOTICE: d5 is the last digit of lo and the first digit of hi.
-	lo := load64(s)
-	hi := load64(s[6:])
-
-	const (
-		pMaskLo = 0xFF000000FF000000 // punctuation lanes of lo (bytes 3 and 7)
-		pWantLo = uint64('.')<<24 | uint64('.')<<56
-		pMaskHi = 0x0000FF000000FF00 // punctuation lanes of hi (bytes 1 and 5)
-		pWantHi = uint64('.')<<8 | uint64('-')<<40
-		blendLo = uint64('0')<<24 | uint64('0')<<56
-		blendHi = uint64('0')<<8 | uint64('0')<<40
-	)
-
-	pd := ((lo ^ pWantLo) & pMaskLo) | ((hi ^ pWantHi) & pMaskHi)
-
-	lod := (lo &^ pMaskLo) | blendLo
-	hid := (hi &^ pMaskHi) | blendHi
-	if pd|nonDigits64(lod)|nonDigits64(hid) != 0 {
-		return false
-	}
-
-	// Repeated-digit rejection: broadcast the first digit to every lane and
-	// compare against both words, with the punctuation lanes blended to '0'
-	// on both sides.
-	bb := (lo & 0xFF) * 0x0101010101010101
-	rep := (lod ^ ((bb &^ pMaskLo) | blendLo)) | (hid ^ ((bb &^ pMaskHi) | blendHi))
-	if rep == 0 {
-		return false
-	}
-
-	v := lod & 0x0F0F0F0F0F0F0F0F // d0 d1 d2 0 d3 d4 d5 0
-	h := hid & 0x0F0F0F0F0F0F0F0F // d5 0 d6 d7 d8 0 dv1 dv2
-	d6 := (h >> 16) & 0x0F
-	d7 := (h >> 24) & 0x0F
-	d8 := (h >> 32) & 0x0F
-	dv1 := (h >> 48) & 0x0F
-	dv2 := h >> 56
-
-	// Same lane dot products as validCPF11, with the weights placed to match
-	// this layout.
-	e := v & 0x00FF00FF00FF00FF        // d0 d2 d3 d5
-	o := (v >> 8) & 0x00FF00FF00FF00FF // d1 0 d4 0
-	const we = 10<<48 | 8<<32 | 7<<16 | 5
-	const wo = 9<<48 | 6<<16
-	sum1 := (e*we)>>48 + (o*wo)>>48 + 4*d6 + 3*d7 + 2*d8
-
-	var e1 uint64
-	if rest := sum1 % 11; rest >= 2 {
-		e1 = 11 - rest
-	}
-
-	sum2 := sum1 + (v*0x0101010101010101)>>56 + d6 + d7 + d8 + 2*dv1
-	var e2 uint64
-	if rest := sum2 % 11; rest >= 2 {
-		e2 = 11 - rest
-	}
-
-	return (dv1^e1)|(dv2^e2) == 0
-}
-
 // String returns the formatted CPF string with punctuation as XXX.XXX.XXX-XX.
 func (cpf CPF) String() string {
-	if !cpf.IsValid() {
+	switch len(cpf) {
+	case 14:
+		s := string(cpf)
+		lo := load64(s)
+		hi := load64(s[6:])
+
+		v := lo ^ 0x2E3030302E303030
+		h := hi ^ 0x30302D3030302E30
+		if (v|(v+0x0F0606060F060606)|h|(h+0x06060F0606060F06))&0xF0F0F0F0F0F0F0F0 != 0 {
+			return ""
+		}
+
+		lo32 := uint32(v)
+		if (lo32^uint32(v>>32))|(lo32^uint32(h>>16))|((lo32^(lo32>>8))&0xFFFF) == 0 {
+			return ""
+		}
+
+		wv := (v * 0x0504030002010000) >> 56
+		dv := (v * 0x0101010101010101) >> 56
+		h1 := (h * 0x0000040302000000) >> 56
+		h2 := (h * 0x0000050403000200) >> 56
+
+		dv5 := 5 * dv
+		sum1 := (wv + h1) + dv5
+		sum2 := (wv + dv) + (h2 + dv5)
+
+		e1 := uint64(cpfCheckDigit[sum1&1023])
+		e2 := uint64(cpfCheckDigit[sum2&1023])
+		if h>>48 != e1|e2<<8 {
+			return ""
+		}
+		return s
+
+	case 11:
+		s := string(cpf)
+		lo := load64(s)
+		hi := load32(s[7:])
+
+		v := lo ^ 0x3030303030303030
+		h := hi ^ 0x30303030
+		if (v|(v+0x0606060606060606)|uint64(h|(h+0x06060606)))&0xF0F0F0F0F0F0F0F0 != 0 {
+			return ""
+		}
+		if (lo^bits.RotateLeft64(lo, 8))|uint64(hi^bits.RotateLeft32(hi, 8)) == 0 {
+			return ""
+		}
+
+		w := (v * 0x0706050403020100) >> 56
+		d := (v * 0x0101010101010101) >> 56
+		d8 := uint64((h >> 8) & 0x0F)
+		d9 := uint64((h >> 16) & 0x0F)
+
+		sum1 := w + 3*d + 2*d8
+		sum2 := (w + 4*d) + (3*d8 + 2*d9)
+
+		e1 := uint64(cpfCheckDigit[sum1&1023])
+		e2 := uint64(cpfCheckDigit[sum2&1023])
+		if uint64(h>>16) != e1|e2<<8 {
+			return ""
+		}
+
+		buf := new([14]byte)
+		binary.LittleEndian.PutUint32(buf[0:4], uint32(lo))
+		buf[3] = '.'
+		binary.LittleEndian.PutUint32(buf[4:8], uint32(lo>>24))
+		buf[7] = '.'
+		binary.LittleEndian.PutUint16(buf[8:10], uint16(lo>>48))
+		buf[10] = byte(hi >> 8)
+		buf[11] = '-'
+		binary.LittleEndian.PutUint16(buf[12:14], uint16(hi>>16))
+		return unsafe.String(&buf[0], 14)
+
+	default:
 		return ""
 	}
-
-	if len(cpf) == 14 {
-		return string(cpf)
-	}
-
-	if len(cpf) != 11 {
-		return ""
-	}
-
-	out := make([]byte, 14)
-
-	out[3] = '.'
-	out[7] = '.'
-	out[11] = '-'
-
-	copy(out[0:3], cpf[0:3])
-	copy(out[4:7], cpf[3:6])
-	copy(out[8:11], cpf[6:9])
-	copy(out[12:14], cpf[9:11])
-
-	return string(out)
 }
 
 // Value implements the driver.Valuer interface for CPF.
