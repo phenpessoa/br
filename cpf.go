@@ -47,6 +47,10 @@ var cpfGroup3 = func() (t [1024]uint64) {
 }()
 
 // GenerateCPF generates a pseudo-random valid CPF.
+//
+// GenerateCPF is optimized for single-goroutine usage and is not safe for
+// concurrent calls; use GenerateCPFConcurrent when generating CPFs from
+// multiple goroutines.
 func GenerateCPF() CPF {
 	// Allocate output buffer upfront so no live values spill across malloc.
 	buf := new([14]byte)
@@ -98,6 +102,58 @@ func GenerateCPF() CPF {
 
 	// sum1 = (10*d0+9*d1+8*d2) + (7*d3+6*d4+5*d5) + (4*d6+3*d7+2*d8)
 	//      = ws + 6*ds0 + 3*ds1
+	sum1 := (s >> 8) + 6*ds0 + 3*ds1
+	c1 := uint64(cpfCheckDigit[sum1&1023])
+	sum2 := sum1 + (s & 0xFF) + 2*c1
+	c2 := uint64(cpfCheckDigit[sum2&1023])
+
+	buf[12] = byte(c1) + '0'
+	buf[13] = byte(c2) + '0'
+	return CPF(unsafe.String(&buf[0], 14))
+}
+
+// GenerateCPFConcurrent generates a pseudo-random valid CPF and is safe for
+// concurrent use from multiple goroutines.
+func GenerateCPFConcurrent() CPF {
+	buf := new([14]byte)
+
+	const (
+		mask21 = (1 << 21) - 1
+		thresh = (1 << 21) % 1000
+	)
+
+	var g0, g1, g2 uint64
+	for {
+		r := rand.Uint64()
+
+		p0 := (r & mask21) * 1000
+		p1 := ((r >> 21) & mask21) * 1000
+		p2 := ((r >> 42) & mask21) * 1000
+		if (((p0&mask21)-thresh)|((p1&mask21)-thresh)|((p2&mask21)-thresh))>>63 != 0 {
+			continue
+		}
+
+		g0 = p0 >> 21
+		g1 = p1 >> 21
+		g2 = p2 >> 21
+		if (g0^g1)|(g1^g2) == 0 && g0%111 == 0 {
+			continue
+		}
+		break
+	}
+
+	e0 := cpfGroup3[g0&1023]
+	e1 := cpfGroup3[g1&1023]
+	e2 := cpfGroup3[g2&1023]
+
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(e0))
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(e1))
+	binary.LittleEndian.PutUint32(buf[8:12], uint32(e2)^('.'^'-')<<24)
+
+	s := (e0 >> 32) + (e1 >> 32) + (e2 >> 32)
+	ds0 := (e0 >> 32) & 0xFF
+	ds1 := (e1 >> 32) & 0xFF
+
 	sum1 := (s >> 8) + 6*ds0 + 3*ds1
 	c1 := uint64(cpfCheckDigit[sum1&1023])
 	sum2 := sum1 + (s & 0xFF) + 2*c1

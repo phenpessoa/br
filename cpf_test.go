@@ -3,6 +3,7 @@ package br
 import (
 	"math/rand/v2"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -505,4 +506,37 @@ func BenchmarkCPF_IsValid11Batch(b *testing.B) {
 	for i := range b.N {
 		boolSink = cpfs[i&4095].IsValid()
 	}
+}
+
+func TestGenerateCPFConcurrent(t *testing.T) {
+	const workers = 8
+	const perWorker = 50_000
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for range perWorker {
+				cpf := GenerateCPFConcurrent()
+				if !cpf.IsValid() || !cpfRefValid(string(cpf)) {
+					t.Errorf("invalid CPF generated concurrently: %s", string(cpf))
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func BenchmarkGenerateCPFConcurrent(b *testing.B) {
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		var local CPF
+		for pb.Next() {
+			local = GenerateCPFConcurrent()
+		}
+		if local != "" && len(local) != 14 {
+			b.Errorf("unexpected cpf len: %d", len(local))
+		}
+	})
 }

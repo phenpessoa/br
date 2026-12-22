@@ -60,6 +60,10 @@ var cnpjPair2 = func() (t [2048]uint32) {
 }()
 
 // GenerateCNPJ generates a pseudo-random valid CNPJ.
+//
+// GenerateCNPJ is optimized for single-goroutine usage and is not safe for
+// concurrent calls; use GenerateCNPJConcurrent when generating CNPJs from
+// multiple goroutines.
 func GenerateCNPJ() CNPJ {
 	// Allocate output buffer upfront so no live values spill across malloc.
 	buf := new([18]byte)
@@ -106,6 +110,77 @@ func GenerateCNPJ() CNPJ {
 	p5 := cnpjPair2[i5&2047]
 
 	// Write formatted XX.XXX.XXX/XXXX- prefix directly into buf.
+	binary.LittleEndian.PutUint16(buf[0:2], uint16(p0))
+	buf[2] = '.'
+	binary.LittleEndian.PutUint16(buf[3:5], uint16(p1))
+	buf[5] = byte(p2)
+	buf[6] = '.'
+	buf[7] = byte(p2 >> 8)
+	binary.LittleEndian.PutUint16(buf[8:10], uint16(p3))
+	buf[10] = '/'
+	binary.LittleEndian.PutUint16(buf[11:13], uint16(p4))
+	binary.LittleEndian.PutUint16(buf[13:15], uint16(p5))
+	buf[15] = '-'
+
+	v0, v1 := uint64((p0>>16)&0xFF), uint64(p0>>24)
+	v2, v3 := uint64((p1>>16)&0xFF), uint64(p1>>24)
+	v4, v5 := uint64((p2>>16)&0xFF), uint64(p2>>24)
+	v6, v7 := uint64((p3>>16)&0xFF), uint64(p3>>24)
+	v8, v9 := uint64((p4>>16)&0xFF), uint64(p4>>24)
+	v10, v11 := uint64((p5>>16)&0xFF), uint64(p5>>24)
+
+	sum1 := 5*v0 + 4*v1 + 3*v2 + 2*v3 + 9*v4 + 8*v5 + 7*v6 + 6*v7 + 5*v8 + 4*v9 + 3*v10 + 2*v11
+	c1 := uint64(cnpjCheckDigit[sum1&4095])
+	sum2 := sum1 + (v0 + v1 + v2 + v3 + v5 + v6 + v7 + v8 + v9 + v10 + v11) - 7*v4 + 2*c1
+	c2 := uint64(cnpjCheckDigit[sum2&4095])
+
+	buf[16] = byte(c1) + '0'
+	buf[17] = byte(c2) + '0'
+	return CNPJ(unsafe.String(&buf[0], 18))
+}
+
+// GenerateCNPJConcurrent generates a pseudo-random valid CNPJ and is safe for
+// concurrent use from multiple goroutines.
+func GenerateCNPJConcurrent() CNPJ {
+	buf := new([18]byte)
+
+	const (
+		pairs  = 36 * 36 // 1296
+		mask21 = (1 << 21) - 1
+		thresh = (1 << 21) % pairs // 224
+	)
+
+	var i0, i1, i2, i3, i4, i5 uint64
+	for {
+		r := rand.Uint64()
+		q0 := (r & mask21) * pairs
+		q1 := ((r >> 21) & mask21) * pairs
+		q2 := ((r >> 42) & mask21) * pairs
+		if (((q0&mask21)-thresh)|((q1&mask21)-thresh)|((q2&mask21)-thresh))>>63 != 0 {
+			continue
+		}
+		i0, i1, i2 = q0>>21, q1>>21, q2>>21
+		break
+	}
+	for {
+		r := rand.Uint64()
+		q3 := (r & mask21) * pairs
+		q4 := ((r >> 21) & mask21) * pairs
+		q5 := ((r >> 42) & mask21) * pairs
+		if (((q3&mask21)-thresh)|((q4&mask21)-thresh)|((q5&mask21)-thresh))>>63 != 0 {
+			continue
+		}
+		i3, i4, i5 = q3>>21, q4>>21, q5>>21
+		break
+	}
+
+	p0 := cnpjPair2[i0&2047]
+	p1 := cnpjPair2[i1&2047]
+	p2 := cnpjPair2[i2&2047]
+	p3 := cnpjPair2[i3&2047]
+	p4 := cnpjPair2[i4&2047]
+	p5 := cnpjPair2[i5&2047]
+
 	binary.LittleEndian.PutUint16(buf[0:2], uint16(p0))
 	buf[2] = '.'
 	binary.LittleEndian.PutUint16(buf[3:5], uint16(p1))

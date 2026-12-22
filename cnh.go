@@ -26,6 +26,10 @@ func NewCNH(s string) (CNH, error) {
 var cnhRandState = rand.Uint64()
 
 // GenerateCNH generates a pseudo-random valid CNH.
+//
+// GenerateCNH is optimized for single-goroutine usage and is not safe for
+// concurrent calls; use GenerateCNHConcurrent when generating CNHs from
+// multiple goroutines.
 func GenerateCNH() CNH {
 	// Allocate output buffer upfront so no live values spill across malloc.
 	buf := new([11]byte)
@@ -64,6 +68,54 @@ func GenerateCNH() CNH {
 	// For CNH weights [2,3,4], [5,6,7], [8,9,10]:
 	//   2*a+3*b+4*c = 6*ds - ws, so sum1 = 6*ds0 + 9*ds1 + 12*ds2 - (ws0+ws1+ws2)
 	//                                    = 6*ds + 3*(ds1 + 2*ds2) - ws.
+	s := (e0 >> 32) + (e1 >> 32) + (e2 >> 32)
+	ds := s & 0xFF
+	ws := s >> 8
+	ds1 := (e1 >> 32) & 0xFF
+	ds2 := (e2 >> 32) & 0xFF
+
+	sum1 := 6*ds + 3*(ds1+2*ds2) - ws
+	c1 := uint64(cpfCheckDigit[sum1&1023])
+	sum2 := sum1 + ds + 2*c1
+	c2 := uint64(cpfCheckDigit[sum2&1023])
+
+	buf[9] = byte(c1) + '0'
+	buf[10] = byte(c2) + '0'
+	return CNH(unsafe.String(&buf[0], 11))
+}
+
+// GenerateCNHConcurrent generates a pseudo-random valid CNH and is safe for
+// concurrent use from multiple goroutines.
+func GenerateCNHConcurrent() CNH {
+	buf := new([11]byte)
+
+	const (
+		mask21 = (1 << 21) - 1
+		thresh = (1 << 21) % 1000
+	)
+
+	var g0, g1, g2 uint64
+	for {
+		r := rand.Uint64()
+
+		p0 := (r & mask21) * 1000
+		p1 := ((r >> 21) & mask21) * 1000
+		p2 := ((r >> 42) & mask21) * 1000
+		if (((p0&mask21)-thresh)|((p1&mask21)-thresh)|((p2&mask21)-thresh))>>63 != 0 {
+			continue
+		}
+		g0, g1, g2 = p0>>21, p1>>21, p2>>21
+		break
+	}
+
+	e0 := cpfGroup3[g0&1023]
+	e1 := cpfGroup3[g1&1023]
+	e2 := cpfGroup3[g2&1023]
+
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(e0))
+	binary.LittleEndian.PutUint32(buf[3:7], uint32(e1))
+	binary.LittleEndian.PutUint32(buf[6:10], uint32(e2))
+
 	s := (e0 >> 32) + (e1 >> 32) + (e2 >> 32)
 	ds := s & 0xFF
 	ws := s >> 8

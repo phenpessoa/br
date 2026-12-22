@@ -1,6 +1,9 @@
 package br
 
-import "testing"
+import (
+	"sync"
+	"testing"
+)
 
 var cnpjSink CNPJ
 
@@ -422,4 +425,37 @@ func BenchmarkCNPJ_IsValid14Batch(b *testing.B) {
 	for i := range b.N {
 		boolSink = cnpjs[i&4095].IsValid()
 	}
+}
+
+func TestGenerateCNPJConcurrent(t *testing.T) {
+	const workers = 8
+	const perWorker = 50_000
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for range perWorker {
+				cnpj := GenerateCNPJConcurrent()
+				if !cnpj.IsValid() || !cnpjRefValid(string(cnpj)) {
+					t.Errorf("invalid CNPJ generated concurrently: %s", string(cnpj))
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func BenchmarkGenerateCNPJConcurrent(b *testing.B) {
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		var local CNPJ
+		for pb.Next() {
+			local = GenerateCNPJConcurrent()
+		}
+		if local != "" && len(local) != 18 {
+			b.Errorf("unexpected cnpj len: %d", len(local))
+		}
+	})
 }

@@ -66,6 +66,10 @@ var cnsTail = [11]uint32{
 }
 
 // GenerateCNS generates a pseudo-random valid CNS.
+//
+// GenerateCNS is optimized for single-goroutine usage and is not safe for
+// concurrent calls; use GenerateCNSConcurrent when generating CNS numbers from
+// multiple goroutines.
 func GenerateCNS() CNS {
 	// Allocate output buffer upfront so no live values spill across malloc.
 	buf := new([18]byte)
@@ -121,6 +125,58 @@ func GenerateCNS() CNS {
 	//   d6..d8 (weights  9, 8, 7): ws2 + 5*ds2
 	//   d9..d10 (weights 6, 5; e3 has a=0, b=d9, c=d10):
 	//            ws3 = 3*d9 + 2*d10, ds3 = d9 + d10 => ws3 + 3*ds3 = 6*d9 + 5*d10
+	ds1 := (e1 >> 32) & 0xFF
+	ws1 := e1 >> 40
+	ds2 := (e2 >> 32) & 0xFF
+	ws2 := e2 >> 40
+	ds3 := (e3 >> 32) & 0xFF
+	ws3 := e3 >> 40
+
+	sum := (e0 >> 32) + ws1 + 8*ds1 + ws2 + 5*ds2 + ws3 + 3*ds3
+	binary.LittleEndian.PutUint32(buf[14:18], cnsTail[uint32(sum)%11])
+	return CNS(unsafe.String(&buf[0], 18))
+}
+
+// GenerateCNSConcurrent generates a pseudo-random valid CNS and is safe for
+// concurrent use from multiple goroutines.
+func GenerateCNSConcurrent() CNS {
+	buf := new([18]byte)
+
+	const (
+		mask16 = 0xFFFF
+		t500   = (1 << 16) % 500
+		t1000  = (1 << 16) % 1000
+		t100   = (1 << 16) % 100
+	)
+
+	var g0, g1, g2, g3 uint64
+	for {
+		r := rand.Uint64()
+
+		p0 := (r & mask16) * 500
+		p1 := ((r >> 16) & mask16) * 1000
+		p2 := ((r >> 32) & mask16) * 1000
+		p3 := (r >> 48) * 100
+		if (((p0&mask16)-t500)|((p1&mask16)-t1000)|((p2&mask16)-t1000)|((p3&mask16)-t100))>>63 != 0 {
+			continue
+		}
+		g0, g1, g2, g3 = p0>>16, p1>>16, p2>>16, p3>>16
+		break
+	}
+
+	e0 := cnsFirst3[g0&511]
+	e1 := cpfGroup3[g1&1023]
+	e2 := cpfGroup3[g2&1023]
+	e3 := cpfGroup3[g3&1023]
+
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(e0))
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(e1))
+	buf[7] = byte(e2)
+	buf[8] = ' '
+	binary.LittleEndian.PutUint16(buf[9:11], uint16(e2>>8))
+	binary.LittleEndian.PutUint16(buf[11:13], uint16(e3>>8))
+	buf[13] = ' '
+
 	ds1 := (e1 >> 32) & 0xFF
 	ws1 := e1 >> 40
 	ds2 := (e2 >> 32) & 0xFF

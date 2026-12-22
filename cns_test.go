@@ -2,6 +2,7 @@ package br
 
 import (
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -370,4 +371,37 @@ func BenchmarkCNS_IsValid18Batch(b *testing.B) {
 	for i := range b.N {
 		boolSink = cnss[i&4095].IsValid()
 	}
+}
+
+func TestGenerateCNSConcurrent(t *testing.T) {
+	const workers = 8
+	const perWorker = 50_000
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for range perWorker {
+				cns := GenerateCNSConcurrent()
+				if !cns.IsValid() || !cnsRefValid(string(cns)) {
+					t.Errorf("invalid CNS generated concurrently: %s", string(cns))
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func BenchmarkGenerateCNSConcurrent(b *testing.B) {
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		var local CNS
+		for pb.Next() {
+			local = GenerateCNSConcurrent()
+		}
+		if local != "" && len(local) != 18 {
+			b.Errorf("unexpected cns len: %d", len(local))
+		}
+	})
 }

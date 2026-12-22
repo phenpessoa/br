@@ -47,6 +47,10 @@ var plateL2DashD4 = func() (t [512]uint32) {
 const plateAlphaNum = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 // GeneratePlate generates a pseudo-random valid Plate.
+//
+// GeneratePlate is optimized for single-goroutine usage and is not safe for
+// concurrent calls; use GeneratePlateConcurrent when generating plates from
+// multiple goroutines.
 func GeneratePlate() Plate {
 	// Allocate output buffer upfront so no live values spill across malloc.
 	buf := new([8]byte)
@@ -64,6 +68,43 @@ func GeneratePlate() Plate {
 		plateRandState += 0xa0761d6478bd642f
 		hi, lo := bits.Mul64(plateRandState, plateRandState^0xe7037ed1a0b428db)
 		r := hi ^ lo
+
+		p0 := (r & mask16) * 676
+		p1 := ((r >> 16) & mask16) * 260
+		p2 := ((r >> 32) & mask16) * 36
+		p3 := (r >> 48) * 100
+		if (((p0&mask16)-t676)|((p1&mask16)-t260)|((p2&mask16)-t36)|((p3&mask16)-t100))>>63 != 0 {
+			continue
+		}
+		i0, i1, i2, i3 = p0>>16, p1>>16, p2>>16, p3>>16
+		break
+	}
+
+	out := uint64(plateAlpha2[i0&1023]) |
+		uint64(plateL2DashD4[i1&511])<<16 |
+		uint64(plateAlphaNum[i2])<<40 |
+		uint64(uint16(cpfGroup3[i3&1023]>>8))<<48
+
+	binary.LittleEndian.PutUint64(buf[:], out)
+	return Plate(unsafe.String(&buf[0], 8))
+}
+
+// GeneratePlateConcurrent generates a pseudo-random valid Plate and is safe
+// for concurrent use from multiple goroutines.
+func GeneratePlateConcurrent() Plate {
+	buf := new([8]byte)
+
+	const (
+		mask16 = 0xFFFF
+		t676   = (1 << 16) % 676
+		t260   = (1 << 16) % 260
+		t36    = (1 << 16) % 36
+		t100   = (1 << 16) % 100
+	)
+
+	var i0, i1, i2, i3 uint64
+	for {
+		r := rand.Uint64()
 
 		p0 := (r & mask16) * 676
 		p1 := ((r >> 16) & mask16) * 260

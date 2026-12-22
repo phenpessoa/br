@@ -1,6 +1,9 @@
 package br
 
-import "testing"
+import (
+	"sync"
+	"testing"
+)
 
 var cnhSink CNH
 
@@ -224,4 +227,37 @@ func BenchmarkCNH_IsValidBatch(b *testing.B) {
 	for i := range b.N {
 		boolSink = cnhs[i&4095].IsValid()
 	}
+}
+
+func TestGenerateCNHConcurrent(t *testing.T) {
+	const workers = 8
+	const perWorker = 50_000
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for range perWorker {
+				cnh := GenerateCNHConcurrent()
+				if !cnh.IsValid() || !cnhRefValid(string(cnh)) {
+					t.Errorf("invalid CNH generated concurrently: %s", string(cnh))
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func BenchmarkGenerateCNHConcurrent(b *testing.B) {
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		var local CNH
+		for pb.Next() {
+			local = GenerateCNHConcurrent()
+		}
+		if local != "" && len(local) != 11 {
+			b.Errorf("unexpected cnh len: %d", len(local))
+		}
+	})
 }

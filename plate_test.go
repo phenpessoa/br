@@ -1,6 +1,9 @@
 package br
 
-import "testing"
+import (
+	"sync"
+	"testing"
+)
 
 var plateSink Plate
 
@@ -333,4 +336,37 @@ func BenchmarkPlate_IsValid8Batch(b *testing.B) {
 	for i := range b.N {
 		boolSink = plates[i&4095].IsValid()
 	}
+}
+
+func TestGeneratePlateConcurrent(t *testing.T) {
+	const workers = 8
+	const perWorker = 50_000
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for range perWorker {
+				plate := GeneratePlateConcurrent()
+				if !plate.IsValid() || !plateRefValid(string(plate)) {
+					t.Errorf("invalid Plate generated concurrently: %s", string(plate))
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func BenchmarkGeneratePlateConcurrent(b *testing.B) {
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		var local Plate
+		for pb.Next() {
+			local = GeneratePlateConcurrent()
+		}
+		if local != "" && len(local) != 8 {
+			b.Errorf("unexpected plate len: %d", len(local))
+		}
+	})
 }
