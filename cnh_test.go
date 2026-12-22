@@ -145,3 +145,83 @@ func TestCNH_String(t *testing.T) {
 		})
 	}
 }
+
+func cnhRefValid(s string) bool {
+	if len(s) != 11 {
+		return false
+	}
+	var sum1, sum2 int
+	for i := range 9 {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		d := int(c - '0')
+		sum1 += (i + 2) * d
+		sum2 += (i + 3) * d
+	}
+	if s[9] < '0' || s[9] > '9' || s[10] < '0' || s[10] > '9' {
+		return false
+	}
+	d9 := int(s[9] - '0')
+	d10 := int(s[10] - '0')
+	e1 := 0
+	if r := sum1 % 11; r >= 2 {
+		e1 = 11 - r
+	}
+	if d9 != e1 {
+		return false
+	}
+	sum2 += 2 * d9
+	e2 := 0
+	if r := sum2 % 11; r >= 2 {
+		e2 = 11 - r
+	}
+	return d10 == e2
+}
+
+func TestCNH_AllByteMutationsAndDifferential(t *testing.T) {
+	base := "96300689842"
+	buf := make([]byte, len(base))
+	for pos := range len(base) {
+		copy(buf, base)
+		for b := range 256 {
+			buf[pos] = byte(b)
+			s := string(buf)
+			got := CNH(s).IsValid()
+			want := cnhRefValid(s)
+			if got != want {
+				t.Fatalf("IsValid(%q) = %v, want %v (pos=%d, byte=%#x)", s, got, want, pos, b)
+			}
+			str := CNH(s).String()
+			if want && str != s {
+				t.Fatalf("String(%q) = %q, want %q", s, str, s)
+			}
+			if !want && str != "" {
+				t.Fatalf("String(%q) = %q, want empty", s, str)
+			}
+		}
+	}
+
+	for range 20_000 {
+		c := GenerateCNH()
+		if !cnhRefValid(string(c)) || !c.IsValid() {
+			t.Fatalf("GenerateCNH produced invalid CNH: %q", c)
+		}
+		if got := c.String(); got != string(c) {
+			t.Fatalf("String(%q) = %q, want %q", c, got, c)
+		}
+	}
+}
+
+func BenchmarkCNH_IsValidBatch(b *testing.B) {
+	cnhs := make([]CNH, 4096)
+	for i := range cnhs {
+		cnhs[i] = GenerateCNH()
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		boolSink = cnhs[i&4095].IsValid()
+	}
+}
