@@ -182,6 +182,11 @@ func TestCNPJ_IsValid(t *testing.T) {
 			cnpj:  CNPJ("12.ABC.345/01DE-35"),
 			valid: true,
 		},
+		{
+			name:  "first official alphanumeric CNPJ",
+			cnpj:  CNPJ("00.000.000/E08G-12"),
+			valid: true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			isValid := tc.cnpj.IsValid()
