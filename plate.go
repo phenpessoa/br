@@ -2,7 +2,11 @@ package br
 
 import (
 	"database/sql/driver"
+	"encoding/binary"
 	"errors"
+	"math/bits"
+	"math/rand/v2"
+	"unsafe"
 )
 
 // Plate represents a Brazilian vehicle license plate.
@@ -17,20 +21,68 @@ func NewPlate(s string) (Plate, error) {
 	return plate, nil
 }
 
+// plateRandState holds the state for wyrand used by GeneratePlate.
+var plateRandState = rand.Uint64()
+
+// plateAlpha2 packs all 26*26 = 676 uppercase letter pairs into uint16.
+var plateAlpha2 = func() (t [1024]uint16) {
+	for i := range 26 {
+		for j := range 26 {
+			t[i*26+j] = uint16('A'+i) | uint16('A'+j)<<8
+		}
+	}
+	return t
+}()
+
+// plateL2DashD4 packs all 26*10 = 260 triples [L2, '-', D4] into bits 0..23 of uint32.
+var plateL2DashD4 = func() (t [512]uint32) {
+	for i := range 26 {
+		for j := range 10 {
+			t[i*10+j] = uint32('A'+i) | uint32('-')<<8 | uint32('0'+j)<<16
+		}
+	}
+	return t
+}()
+
+const plateAlphaNum = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
 // GeneratePlate generates a pseudo-random valid Plate.
 func GeneratePlate() Plate {
-	data := make([]byte, 8)
-	data[3] = '-'
+	// Allocate output buffer upfront so no live values spill across malloc.
+	buf := new([8]byte)
 
-	for i := range 3 {
-		data[i] = randomAlphaUpper()
+	const (
+		mask16 = 0xFFFF
+		t676   = (1 << 16) % 676
+		t260   = (1 << 16) % 260
+		t36    = (1 << 16) % 36
+		t100   = (1 << 16) % 100
+	)
+
+	var i0, i1, i2, i3 uint64
+	for {
+		plateRandState += 0xa0761d6478bd642f
+		hi, lo := bits.Mul64(plateRandState, plateRandState^0xe7037ed1a0b428db)
+		r := hi ^ lo
+
+		p0 := (r & mask16) * 676
+		p1 := ((r >> 16) & mask16) * 260
+		p2 := ((r >> 32) & mask16) * 36
+		p3 := (r >> 48) * 100
+		if (((p0&mask16)-t676)|((p1&mask16)-t260)|((p2&mask16)-t36)|((p3&mask16)-t100))>>63 != 0 {
+			continue
+		}
+		i0, i1, i2, i3 = p0>>16, p1>>16, p2>>16, p3>>16
+		break
 	}
 
-	data[4] = randomDigit()
-	data[5] = randomAlphaNumericalUpper()
-	data[6], data[7] = randomDigit(), randomDigit()
+	out := uint64(plateAlpha2[i0&1023]) |
+		uint64(plateL2DashD4[i1&511])<<16 |
+		uint64(plateAlphaNum[i2])<<40 |
+		uint64(uint16(cpfGroup3[i3&1023]>>8))<<48
 
-	return Plate(string(data))
+	binary.LittleEndian.PutUint64(buf[:], out)
+	return Plate(unsafe.String(&buf[0], 8))
 }
 
 // ErrInvalidPlate is an error returned when an invalid license plate is encountered.
@@ -42,96 +94,67 @@ var ErrInvalidPlate = errors.New("br: invalid license plate")
 //
 // The formats accepted are: XXXXXXX, XXX-XXXX, XXX.XXXX
 func (p Plate) IsValid() bool {
+	var w uint64
 	switch len(p) {
-	case 7:
-		for i := range 3 {
-			cur := asciiLowerToUpper(p[i])
-			if !isAlphaUpper(cur) {
-				return false
-			}
-		}
-
-		if !isDigit(p[3]) {
-			return false
-		}
-
-		if !isAlphaNumericalUpper(asciiLowerToUpper(p[4])) {
-			return false
-		}
-
-		return isDigit(p[5]) && isDigit(p[6])
 	case 8:
-		if p[3] != '.' && p[3] != '-' {
-			return false
-		}
-
-		for i := range 3 {
-			cur := asciiLowerToUpper(p[i])
-			if !isAlphaUpper(cur) {
-				return false
-			}
-		}
-
-		if !isDigit(p[4]) {
-			return false
-		}
-
-		if !isAlphaNumericalUpper(asciiLowerToUpper(p[5])) {
-			return false
-		}
-
-		return isDigit(p[6]) && isDigit(p[7])
+		w = load64(string(p))
+	case 7:
+		s := string(p)
+		w = (uint64(load32(s)) & 0x00FFFFFF) | (uint64('-') << 24) | (uint64(load32(s[3:])) << 32)
 	default:
 		return false
 	}
+
+	// Uppercase letter lanes (0, 1, 2, 5) when bit 6 is set; leaves digits and
+	// separators untouched.
+	up := w &^ ((w & 0x0000400000404040) >> 1)
+	u := up & 0x7F7F7F7F7F7F7F7F
+
+	// Single-word SWAR range check across all 8 lanes (zero cross-byte carry
+	// because every byte of u <= 0x7F):
+	//   lanes 0,1,2:   'A'..'Z' (0x41..0x5A) -> +0x3F, +0x25
+	//   lane  3:       '-'..'.' (0x2D..0x2E) -> +0x53, +0x51
+	//   lanes 4,5,6,7: '0'..'9' (0x30..0x39) -> +0x50, +0x46
+	// Lane 5 also accepts 'A'..'Z' (Mercosul format).
+	ok := ((u + 0x50505050533F3F3F) &^ (u + 0x4646464651252525)) |
+		(((u + 0x00003F0000000000) &^ (u + 0x0000250000000000)) & 0x0000800000000000)
+
+	return (up|^ok)&0x8080808080808080 == 0
 }
 
 // String returns the license plate as an uppercase formatted string.
 //
 // String always returns the plate in the XXX-XXXX format and in uppercase.
 func (p Plate) String() string {
-	if !p.IsValid() {
+	var w uint64
+	isLen8 := len(p) == 8
+	if isLen8 {
+		w = load64(string(p))
+	} else if len(p) == 7 {
+		s := string(p)
+		w = (uint64(load32(s)) & 0x00FFFFFF) | (uint64('-') << 24) | (uint64(load32(s[3:])) << 32)
+	} else {
 		return ""
 	}
 
-	if len(p) == 8 {
-		if p[3] == '-' && !hasLowerPlate(p) {
-			return string(p)
-		}
+	up := w &^ ((w & 0x0000400000404040) >> 1)
+	u := up & 0x7F7F7F7F7F7F7F7F
 
-		out := make([]byte, 8)
-		copy(out, p)
-		out[3] = '-'
-		upperPlate(out)
-		return string(out)
-	}
+	ok := ((u + 0x50505050533F3F3F) &^ (u + 0x4646464651252525)) |
+		(((u + 0x00003F0000000000) &^ (u + 0x0000250000000000)) & 0x0000800000000000)
 
-	if len(p) != 7 {
+	if (up|^ok)&0x8080808080808080 != 0 {
 		return ""
 	}
 
-	out := make([]byte, 8)
-	copy(out[:3], p[:3])
-	out[3] = '-'
-	copy(out[4:8], p[3:7])
-	upperPlate(out)
+	formatted := (up &^ (0xFF << 24)) | (uint64('-') << 24)
+	if isLen8 && formatted == w {
+		return string(p)
+	}
 
-	return string(out)
-}
-
-// hasLowerPlate reports whether a valid plate has a lowercase letter.
-func hasLowerPlate(p Plate) bool {
-	return p[0] >= 'a' || p[1] >= 'a' || p[2] >= 'a' || p[5] >= 'a'
-}
-
-// upperPlate changes the letters of a valid plate in the XXX-XXXX format to
-// uppercase, in place.
-func upperPlate(b []byte) {
-	_ = b[7]
-	b[0] &^= 0x20
-	b[1] &^= 0x20
-	b[2] &^= 0x20
-	b[5] = asciiLowerToUpper(b[5])
+	buf := new([8]byte)
+	binary.LittleEndian.PutUint64(buf[:], formatted)
+	return unsafe.String(&buf[0], 8)
 }
 
 // Value implements the driver.Valuer interface for Plate.

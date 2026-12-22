@@ -240,3 +240,97 @@ func TestPlate_String(t *testing.T) {
 		})
 	}
 }
+
+func plateRefValid(s string) bool {
+	var raw [7]byte
+	switch len(s) {
+	case 7:
+		copy(raw[:], s)
+	case 8:
+		if s[3] != '-' && s[3] != '.' {
+			return false
+		}
+		copy(raw[0:3], s[0:3])
+		copy(raw[3:7], s[4:8])
+	default:
+		return false
+	}
+
+	isAlpha := func(b byte) bool {
+		return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+	}
+	isDig := func(b byte) bool {
+		return b >= '0' && b <= '9'
+	}
+	return isAlpha(raw[0]) && isAlpha(raw[1]) && isAlpha(raw[2]) &&
+		isDig(raw[3]) && (isDig(raw[4]) || isAlpha(raw[4])) &&
+		isDig(raw[5]) && isDig(raw[6])
+}
+
+func TestPlate_AllByteMutationsAndDifferential(t *testing.T) {
+	bases := []string{
+		"BRA-2023",
+		"BRA.2023",
+		"BRA2023",
+		"bra-2a23",
+		"bra.2a23",
+		"bra2a23",
+		"BRA-2Z23",
+		"BRA2A23",
+	}
+
+	for _, base := range bases {
+		buf := make([]byte, len(base))
+		for pos := range len(base) {
+			copy(buf, base)
+			for b := range 256 {
+				buf[pos] = byte(b)
+				s := string(buf)
+				got := Plate(s).IsValid()
+				want := plateRefValid(s)
+				if got != want {
+					t.Fatalf("IsValid(%q) = %v, want %v (pos=%d, byte=%#x)", s, got, want, pos, b)
+				}
+				str := Plate(s).String()
+				if want {
+					if len(str) != 8 || str[3] != '-' || !plateRefValid(str) {
+						t.Fatalf("String(%q) = %q, want valid XXX-XXXX plate", s, str)
+					}
+					for i := range len(str) {
+						if str[i] >= 'a' && str[i] <= 'z' {
+							t.Fatalf("String(%q) = %q contains lowercase", s, str)
+						}
+					}
+				} else if str != "" {
+					t.Fatalf("String(%q) = %q, want empty", s, str)
+				}
+			}
+		}
+	}
+
+	for range 20_000 {
+		p := GeneratePlate()
+		if !plateRefValid(string(p)) || !p.IsValid() {
+			t.Fatalf("GeneratePlate produced invalid plate: %q", p)
+		}
+		if got := p.String(); got != string(p) {
+			t.Fatalf("String(%q) = %q, want %q", p, got, p)
+		}
+		raw := Plate(string(p[0:3]) + string(p[4:8]))
+		if !raw.IsValid() || raw.String() != string(p) {
+			t.Fatalf("raw round-trip failed for %q", p)
+		}
+	}
+}
+
+func BenchmarkPlate_IsValid8Batch(b *testing.B) {
+	plates := make([]Plate, 4096)
+	for i := range plates {
+		plates[i] = GeneratePlate()
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		boolSink = plates[i&4095].IsValid()
+	}
+}
